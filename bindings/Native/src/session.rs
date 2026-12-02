@@ -96,6 +96,15 @@ impl ManagedSession {
             Self::Edit(editor) => editor.set_page_def(section, json),
         }
     }
+    fn import_html(&mut self, html: &str) -> Result<u64, NativeHostError> {
+        match self {
+            Self::View(session) => session.import_html(html),
+            // 편집기의 실행 취소·선택 상태가 모르는 사이에 문서가 바뀌면 안 된다.
+            Self::Edit(_) => Err(NativeHostError::InvalidArgument(
+                "importHtml needs a viewer session".into(),
+            )),
+        }
+    }
     fn prepare_save(&mut self, format: NativeSaveFormat) -> Result<PreparedSave, NativeHostError> {
         match self {
             Self::View(session) => session.prepare_save(format),
@@ -320,6 +329,12 @@ enum Request {
     SetPageDef {
         section: u32,
         def: Value,
+    },
+    /// Import an HTML file into a blank viewer document after its page setup
+    /// is set. A path, not inline HTML: embedded pictures exceed the request
+    /// limit, and the file is bounded like an opened document.
+    ImportHtml {
+        path: String,
     },
     ObjectParagraphs {
         section: u32,
@@ -880,6 +895,24 @@ pub unsafe extern "C" fn rhwp_session_open(
     })
 }
 
+/// HTML 파일을 문서 한도(`MAX_DOCUMENT_BYTES`) 안에서 UTF-8 로 읽는다.
+fn read_html_file(path: &str) -> Result<String, NativeHostError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|_| NativeHostError::InvalidArgument("html file cannot be opened".into()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DOCUMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| NativeHostError::InvalidArgument("html file cannot be read".into()))?;
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(NativeHostError::LimitExceeded(
+            "html file exceeds document limit".into(),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| NativeHostError::InvalidArgument("html is not UTF-8".into()))
+}
+
 /// HTML 본문으로 새 문서 세션을 연다. 길이 0이면 빈 문서다.
 ///
 /// # Safety
@@ -1036,6 +1069,10 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let revision = record.set_page_def(section, &def.to_string())?;
                     Ok(json!({"ok":true,"revision":revision}))
                 }
+                Request::ImportHtml { path } => {
+                    let revision = record.import_html(&read_html_file(&path)?)?;
+                    Ok(json!({"ok":true,"revision":revision}))
+                }
                 Request::ObjectParagraphs { section } => Ok(json!({"ok":true,"paragraphs":session.object_paragraphs(section)?})),
                 Request::ParaProperties { section, paragraph } => {
                     let properties = session.document().get_para_properties_at_native(section as usize, paragraph as usize).map_err(NativeHostError::from)?;
@@ -1109,4 +1146,60 @@ pub extern "C" fn rhwp_session_buffer_release(buffer: u64) -> *mut c_char {
             Ok(json!({"ok":true}))
         })
     })
+}
+
+#[cfg(test)]
+mod import_html_tests {
+    use super::*;
+
+    // 응답은 CString::into_raw 로 넘어온다. 이 파일은 다른 테스트 크레이트에도 포함돼 rhwp_string_free 를 쓰지 않는다.
+    fn call(raw: *mut c_char) -> Value {
+        let text = unsafe { CString::from_raw(raw) }.into_string().unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn request(handle: u64, body: Value) -> Value {
+        let bytes = body.to_string();
+        call(unsafe { rhwp_session_request(handle, bytes.as_ptr(), bytes.len()) })
+    }
+
+    #[test]
+    fn import_html_reads_the_file_into_a_blank_landscape_document() {
+        let opened = call(unsafe { rhwp_session_open_html(std::ptr::null(), 0) });
+        let handle = opened["handle"].as_u64().unwrap();
+        let page = json!({"width":59528,"height":84188,"marginLeft":5668,"marginRight":5668,"marginTop":4252,"marginBottom":4252,"landscape":true});
+        assert_eq!(
+            request(handle, json!({"op":"setPageDef","section":0,"def":page}))["ok"],
+            true
+        );
+
+        let path = std::env::temp_dir().join(format!("rhwp-import-{handle}.html"));
+        std::fs::write(
+            &path,
+            "<table border=\"1\"><tr><td>a</td><td>b</td></tr></table>",
+        )
+        .unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        assert_eq!(
+            request(handle, json!({"op":"importHtml","path":path}))["ok"],
+            true
+        );
+        // 내용이 생긴 문서에는 다시 가져오지 않는다.
+        assert_eq!(
+            request(handle, json!({"op":"importHtml","path":path}))["ok"],
+            false
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        let def = request(handle, json!({"op":"pageDef","section":0}));
+        assert_eq!(def["def"]["landscape"], true);
+        assert_eq!(
+            request(
+                handle,
+                json!({"op":"importHtml","path":"/nonexistent.html"})
+            )["ok"],
+            false
+        );
+        call(rhwp_session_close(handle));
+    }
 }

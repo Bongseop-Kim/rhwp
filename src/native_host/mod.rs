@@ -195,7 +195,10 @@ impl NativeDocumentSession {
     /// Body paragraphs of one section that hold object controls (tables,
     /// pictures, shapes, fields ...). Scalar text edits reject these paragraphs,
     /// so a host uses this to offer object actions instead of a text caret.
-    pub fn object_paragraphs(&self, section: u32) -> Result<Vec<NativeObjectParagraph>, NativeHostError> {
+    pub fn object_paragraphs(
+        &self,
+        section: u32,
+    ) -> Result<Vec<NativeObjectParagraph>, NativeHostError> {
         use crate::model::control::Control;
         let section = self
             .core
@@ -211,7 +214,9 @@ impl NativeDocumentSession {
                 let mut objects = paragraph
                     .controls
                     .iter()
-                    .filter(|control| !matches!(control, Control::SectionDef(_) | Control::ColumnDef(_)))
+                    .filter(|control| {
+                        !matches!(control, Control::SectionDef(_) | Control::ColumnDef(_))
+                    })
                     .peekable();
                 objects.peek()?;
                 Some(NativeObjectParagraph {
@@ -225,14 +230,27 @@ impl NativeDocumentSession {
     pub fn new_from_html(html: &str) -> Result<Self, NativeHostError> {
         let mut core = DocumentCore::new_empty();
         core.create_blank_document_native()?;
-        let result = core.paste_html_native(0, 0, 0, html)?;
-        if !result.contains("\"ok\":true") {
+        import_document_html(&mut core, html)?;
+        Ok(Self::from_core(core))
+    }
+
+    /// 빈 문서에 HTML 을 가져온다(`new_from_html` 과 같은 가져오기). 그 전에 쪽 설정을
+    /// 바꿀 수 있다는 점만 다르다 — 폭을 적지 않은 표는 붙이는 순간의 본문 폭을 받고 쪽
+    /// 설정을 나중에 바꿔도 표 폭은 그대로이므로, 가로 용지 문서는 용지를 먼저 정하고
+    /// 가져와야 한다. 내용이 있는 문서는 거부한다.
+    pub fn import_html(&mut self, html: &str) -> Result<u64, NativeHostError> {
+        if !is_blank_document(self.core.document()) {
             return Err(NativeHostError::InvalidArgument(
-                "HTML could not be imported".into(),
+                "importHtml needs a blank document".into(),
             ));
         }
-        flow_top_level_tables(&mut core)?;
-        Ok(Self::from_core(core))
+        import_document_html(&mut self.core, html)?;
+        // from_core 와 같다: 가져온 글꼴 이름을 공급 글꼴에 맞추고, 못 맞추면 원본 메트릭을 쓴다.
+        #[cfg(feature = "native-skia")]
+        if let Some(renderer) = self.renderer.get() {
+            let _ = renderer.prepare_native_otf_fonts(&mut self.core);
+        }
+        self.did_mutate()
     }
 
     pub fn open_bytes(bytes: &[u8], password: Option<&[u8]>) -> Result<Self, NativeHostError> {
@@ -419,6 +437,33 @@ impl NativeDocumentSession {
     }
 }
 
+/// 빈 문서에 HTML 을 붙이고 최상위 표를 본문 흐름에 놓는다.
+fn import_document_html(core: &mut DocumentCore, html: &str) -> Result<(), NativeHostError> {
+    let result = core.paste_html_native(0, 0, 0, html)?;
+    if !result.contains("\"ok\":true") {
+        return Err(NativeHostError::InvalidArgument(
+            "HTML could not be imported".into(),
+        ));
+    }
+    flow_top_level_tables(core)
+}
+
+/// 구역 하나, 글자 없는 문단 하나, 구역·단 정의 말고는 개체가 없는 문서.
+fn is_blank_document(document: &crate::model::document::Document) -> bool {
+    use crate::model::control::Control;
+    let [section] = document.sections.as_slice() else {
+        return false;
+    };
+    let [paragraph] = section.paragraphs.as_slice() else {
+        return false;
+    };
+    paragraph.text.is_empty()
+        && paragraph
+            .controls
+            .iter()
+            .all(|control| matches!(control, Control::SectionDef(_) | Control::ColumnDef(_)))
+}
+
 /// HTML 가져오기는 표를 글자처럼 취급하는 개체로 만든다. 붙여넣기에는 맞지만,
 /// 문서 전체를 HTML로 열 때는 한 쪽보다 긴 표가 쪽 경계에서 나뉘지 못해 잘린다.
 /// 새 문서의 최상위 표를 본문 흐름에 놓고 행 단위로 쪽을 나누게 한다.
@@ -493,6 +538,51 @@ mod html_table_flow_tests {
             crate::model::table::TablePageBreak::RowBreak
         );
         assert!(tables[0].repeat_header);
+    }
+
+    /// 첫 행 칸 폭의 합(HWPUNIT).
+    fn first_row_width(table: &crate::model::table::Table) -> u32 {
+        table
+            .cells
+            .iter()
+            .filter(|cell| cell.row == 0)
+            .map(|cell| cell.width)
+            .sum()
+    }
+
+    #[test]
+    fn import_html_after_landscape_page_def_sizes_tables_to_the_landscape_body() {
+        // A4, 좌우 20mm · 위아래 15mm, 가로
+        let page = r#"{"width":59528,"height":84188,"marginLeft":5668,"marginRight":5668,"marginTop":4252,"marginBottom":4252,"marginHeader":0,"marginFooter":0,"landscape":true}"#;
+        let mut landscape = NativeDocumentSession::new_blank().unwrap();
+        landscape.set_page_def(0, page).unwrap();
+        landscape.import_html(&table_html(3)).unwrap();
+
+        let section = &landscape.document().document().sections[0];
+        assert!(section.section_def.page_def.landscape);
+        let wide = tables(&landscape);
+        assert_eq!(wide.len(), 1);
+        assert!(!wide[0].common.treat_as_char);
+        // 가로 본문 폭(84188 - 2 × 5668)에서 표 바깥 여백(2 × 283)을 뺀 폭을 열이 나눠 갖는다.
+        let body = 84188 - 2 * 5668 - 2 * 283;
+        assert!(
+            body - first_row_width(wide[0]) < 2,
+            "{}",
+            first_row_width(wide[0])
+        );
+
+        // 같은 HTML 을 세로 빈 문서 기본 설정으로 열면 표가 더 좁다.
+        let portrait = NativeDocumentSession::new_from_html(&table_html(3)).unwrap();
+        assert!(first_row_width(tables(&portrait)[0]) < first_row_width(wide[0]));
+    }
+
+    #[test]
+    fn import_html_rejects_a_document_with_content() {
+        let mut session = NativeDocumentSession::new_from_html("<p>text</p>").unwrap();
+        assert!(session.import_html(&table_html(1)).is_err());
+        let mut blank = NativeDocumentSession::new_blank().unwrap();
+        blank.import_html("<p>text</p>").unwrap();
+        assert!(blank.import_html("<p>again</p>").is_err());
     }
 
     #[test]
